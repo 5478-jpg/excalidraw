@@ -84,6 +84,14 @@ import {
   actionZoomOut,
 } from "../actions/actionCanvas";
 
+import {
+  acceptTextSuggestion,
+  buildWordIndex,
+  getTextSuggestion,
+} from "./textSuggestions";
+
+import type { TextSuggestion } from "./textSuggestions";
+
 import type { ParsedDataTranferList } from "../clipboard";
 
 import type App from "../components/App";
@@ -375,6 +383,8 @@ export const textWysiwyg = ({
     currentTextLayout.font !== getFontString(updatedTextElement);
 
   let LAST_THEME = app.state.theme;
+  // (assigned once the editor is set up, see updateSuggestion)
+  let renderSuggestion = () => {};
 
   const updateWysiwygStyle = () => {
     LAST_THEME = app.state.theme;
@@ -587,6 +597,8 @@ export const textWysiwyg = ({
 
       app.scene.mutateElement(updatedTextElement, { x: coordX, y: coordY });
     }
+    // the suggestion follows the text (zoom, scroll, a style change)
+    renderSuggestion();
   };
 
   const editable = ownerDocument.createElement("textarea");
@@ -597,6 +609,7 @@ export const textWysiwyg = ({
   // prevent line wrapping on Safari
   editable.wrap = "off";
   editable.classList.add("excalidraw-wysiwyg");
+  editable.setAttribute("aria-autocomplete", "inline");
 
   let whiteSpace = "pre";
   let wordBreak = "normal";
@@ -690,10 +703,10 @@ export const textWysiwyg = ({
   };
 
   /**
-   * Where the caret is on screen (see getViewportCoords), as the editor lays
-   * the text out: the bounds of its line-high stroke.
+   * Where the caret is in the text, as the editor lays it out: its line, and
+   * its x from the text's (unrotated) left edge, in scene units.
    */
-  const getCaretViewportBounds = () => {
+  const getCaretLayout = () => {
     const layout = currentTextLayout;
     if (!layout) {
       return null;
@@ -744,6 +757,19 @@ export const textWysiwyg = ({
       lineStartX +
       (nativeX ??
         (direction === "rtl" ? lineWidth - widthBefore : widthBefore));
+    return { layout, lineIndex, caretX, direction };
+  };
+
+  /**
+   * Where the caret is on screen (see getViewportCoords), as the editor lays
+   * the text out: the bounds of its line-high stroke.
+   */
+  const getCaretViewportBounds = () => {
+    const caretLayout = getCaretLayout();
+    if (!caretLayout) {
+      return null;
+    }
+    const { layout, lineIndex, caretX } = caretLayout;
     const center = pointFrom(
       layout.x + layout.width / 2,
       layout.y + layout.height / 2,
@@ -763,6 +789,153 @@ export const textWysiwyg = ({
       bottom: Math.max(y1, y2),
     };
   };
+
+  // Completes the word being typed from the words already on the canvas:
+  // the rest of it shows faded after the caret, in the text's own font, and
+  // Tab takes it (see textSuggestions)
+  const otherWords = buildWordIndex(
+    app.scene
+      .getNonDeletedElements()
+      .flatMap((el) =>
+        isTextElement(el) && el.id !== element.id ? [el.originalText] : [],
+      ),
+  );
+  let suggestion: TextSuggestion | null = null;
+  let isComposing = false;
+
+  const suggestionEl = ownerDocument.createElement("div");
+  suggestionEl.className = "excalidraw-wysiwyg-suggestion";
+  // the textarea announces it (see updateSuggestion)
+  suggestionEl.setAttribute("aria-hidden", "true");
+  Object.assign(suggestionEl.style, {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    margin: 0,
+    padding: 0,
+    pointerEvents: "none",
+    whiteSpace: "pre",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    transformOrigin: "0 0",
+    zIndex: "var(--zIndex-wysiwyg)",
+    display: "none",
+  });
+
+  renderSuggestion = () => {
+    const caretLayout = suggestion && !isDestroyed && getCaretLayout();
+    if (!suggestion || !caretLayout) {
+      suggestionEl.style.display = "none";
+      return;
+    }
+    const { layout, lineIndex, caretX } = caretLayout;
+    const anchorRatio =
+      layout.textAlign === "center"
+        ? 0.5
+        : layout.textAlign === "right"
+        ? 1
+        : 0;
+    const editorWidth = parseFloat(editable.style.width) || layout.width;
+    // from the text's (see getCaretLayout) to the editor box's coords
+    const x = caretX + (editorWidth - layout.width) * anchorRatio;
+    // how wide the text may get: a label, its container's; a wrapped text,
+    // its own width; a text that grows with its content, unlimited
+    const textElement = app.scene.getElement<ExcalidrawTextElement>(element.id);
+    const container =
+      textElement &&
+      getContainerElement(textElement, app.scene.getNonDeletedElementsMap());
+    const maxWidth = container
+      ? getBoundTextMaxWidth(container, textElement)
+      : textElement && !textElement.autoResize
+      ? layout.width
+      : Infinity;
+    // the completed line keeps its alignment: the room is up to where its
+    // end can reach
+    const room =
+      anchorRatio * layout.width + (1 - anchorRatio) * maxWidth - caretX;
+    const opacity = parseFloat(editable.style.opacity);
+    suggestionEl.textContent = suggestion.suffix;
+    Object.assign(suggestionEl.style, {
+      display: "block",
+      font: editable.style.font,
+      fontFamily: editable.style.fontFamily,
+      lineHeight: editable.style.lineHeight,
+      height: `${layout.lineHeightPx}px`,
+      color: editable.style.color,
+      // faded, as placeholders are
+      opacity: String((Number.isNaN(opacity) ? 1 : opacity) * 0.4),
+      maxWidth: Number.isFinite(room) ? `${Math.max(0, room)}px` : "none",
+      // the editor's own placement (zoom, rotation), then to the caret
+      transform: `${editable.style.transform} translate(${x}px, ${
+        lineIndex * layout.lineHeightPx
+      }px)`,
+    });
+  };
+
+  const updateSuggestion = () => {
+    const { selectionStart, selectionEnd, value } = editable;
+    const caretLayout = !isDestroyed && getCaretLayout();
+    // not over a selection, while an IME composes, or on a right-to-left
+    // line (where "after the caret" is to its left)
+    const next =
+      !caretLayout ||
+      isComposing ||
+      selectionStart !== selectionEnd ||
+      caretLayout.direction === "rtl"
+        ? null
+        : getTextSuggestion(value, selectionEnd, otherWords);
+    if (next?.word !== suggestion?.word) {
+      // aria-autocomplete="inline" tells assistive tech the completion is
+      // the rest of the word; the description reads it out
+      if (next) {
+        editable.setAttribute("aria-description", next.word);
+      } else {
+        editable.removeAttribute("aria-description");
+      }
+    }
+    suggestion = next;
+    renderSuggestion();
+  };
+
+  const acceptSuggestion = () => {
+    if (!suggestion) {
+      return;
+    }
+    const end = suggestion.start + suggestion.prefix.length;
+    // typed in the word's own case, only the rest of it is added; otherwise
+    // the word replaces what was typed, as it's spelled on the canvas
+    const keepsPrefix = suggestion.word.startsWith(suggestion.prefix);
+    editable.setSelectionRange(keepsPrefix ? end : suggestion.start, end);
+    // execCommand keeps the textarea's undo stack: one undo takes it back
+    if (
+      !ownerDocument.execCommand?.(
+        "insertText",
+        false,
+        keepsPrefix ? suggestion.suffix : suggestion.word,
+      )
+    ) {
+      const next = acceptTextSuggestion(editable.value, suggestion);
+      editable.value = next.text;
+      editable.setSelectionRange(next.caret, next.caret);
+      editable.dispatchEvent(new Event("input"));
+    }
+    updateSuggestion();
+  };
+
+  const onSelectionChange = () => {
+    if (ownerDocument.activeElement === editable) {
+      updateSuggestion();
+    }
+  };
+  ownerDocument.addEventListener("selectionchange", onSelectionChange);
+  editable.addEventListener("compositionstart", () => {
+    isComposing = true;
+    updateSuggestion();
+  });
+  editable.addEventListener("compositionend", () => {
+    isComposing = false;
+    updateSuggestion();
+  });
 
   /**
    * Keyboard zoom keeps the caret where it is on screen (or, out of view, the
@@ -940,6 +1113,7 @@ export const textWysiwyg = ({
         editable.selectionEnd = selectionStart;
       }
       onChange(editable.value);
+      updateSuggestion();
       // once the update, and any scroll it made (see
       // AppText.handleTextWysiwyg), is in the app's state
       queueMicrotask(followCaretFromUnderPanels);
@@ -947,6 +1121,19 @@ export const textWysiwyg = ({
   }
 
   editable.onkeydown = (event) => {
+    // Tab takes the suggestion; without one, it indents as before
+    if (
+      suggestion &&
+      event.key === KEYS.TAB &&
+      !event.shiftKey &&
+      !event.altKey &&
+      !event[KEYS.CTRL_OR_CMD] &&
+      !event.isComposing
+    ) {
+      event.preventDefault();
+      acceptSuggestion();
+      return;
+    }
     if (!event.shiftKey && actionZoomIn.keyTest(event)) {
       event.preventDefault();
       app.actionManager.executeAction(
@@ -1249,6 +1436,8 @@ export const textWysiwyg = ({
     editorBox?.style.removeProperty("left");
     editorBox?.style.removeProperty("right");
 
+    ownerDocument.removeEventListener("selectionchange", onSelectionChange);
+    suggestionEl.remove();
     editable.remove();
   };
 
@@ -1536,6 +1725,8 @@ export const textWysiwyg = ({
   });
   ownerWindow.addEventListener("beforeunload", handleSubmit);
   editorBox!.appendChild(editable);
+  editorBox!.appendChild(suggestionEl);
+  updateSuggestion();
 
   return handleSubmit;
 };
